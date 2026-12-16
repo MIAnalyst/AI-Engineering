@@ -495,6 +495,107 @@ If the agent picks the wrong tool, **fix the description** first. Make descripti
 
 ---
 
+## Other ways to build agentic RAG
+
+The agent in this note is agentic RAG in its simplest form, a **retrieval agent**. The LLM decides whether to retrieve at all, which knowledge base to search, and whether to search again after reading the results. That passes the test from [Traditional RAG Vs Agentic RAG §7](Traditional%20RAG%20Vs%20Agentic%20RAG.md): the LLM changes the path the graph takes.
+
+What `create_agent` doesn't do is **guarantee** a checking step. Nothing forces the agent to grade whether the retrieved chunks are relevant, rewrite a poor query, or check its answer against the sources. A good model often does some of this on its own, but it can also skip it.
+
+### The options
+
+| # | Approach | How it works | Use it when |
+|---|---|---|---|
+| 1 | **`create_agent`** (this note) | The prebuilt loop: the model calls tools, observes the results, repeats | You want the standard loop, which covers most cases |
+| 2 | **`create_agent` + middleware** | The same agent, plus hooks that run before or after each model call or tool call | You need a rule around the loop, such as a cap on tool calls, without building a graph |
+| 3 | **Hand-built LangGraph graph** | You write the nodes and edges yourself: `StateGraph`, `ToolNode`, conditional edges | You need steps the LLM can't skip, e.g. retrieve → **grade documents** → relevant? generate : **rewrite the query** and retry. This is the graph in [Traditional RAG Vs Agentic RAG §6](Traditional%20RAG%20Vs%20Agentic%20RAG.md), and the base for CRAG, Self-RAG and Adaptive-RAG below |
+| 4 | **Router** | One LLM call classifies the question and sends it to one retriever, with no loop | Clear-cut sources and simple questions. It is cheaper and more predictable, but strictly a workflow rather than an agent (see [Introduction To Router In LangGraph](../LangGraph/Introduction%20To%20Router%20In%20LangGraph.md)) |
+| 5 | **Multi-agent (supervisor)** | A main agent calls one specialist RAG agent per domain as if it were a tool | Many sources, or separate teams that each own a knowledge base |
+| 6 | **Deep agents** (`create_deep_agent` from the `deepagents` package) | A heavier prebuilt agent from LangChain with a built-in filesystem, context management, sub-agents and long-term memory. LangChain's current RAG tutorial uses it | Long research tasks with many retrieval steps |
+| 7 | **No framework** | Your own loop over the model provider's tool-calling API | You want no dependencies, or full control |
+
+**Approach 2 in practice.** Middleware adds rules without changing the graph:
+
+```python
+from langchain.agents.middleware import ToolCallLimitMiddleware
+
+react_node = create_agent(
+    model=llm,
+    tools=tools,
+    middleware=[ToolCallLimitMiddleware(run_limit=5, exit_behavior="end")],   # at most 5 tool calls per run
+)
+```
+
+When the limit is reached, the run ends with the message "Tool call limit reached". Other built-in middleware includes `ModelCallLimitMiddleware`, `HumanInTheLoopMiddleware`, `SummarizationMiddleware` and `PIIMiddleware`. To write your own, use the hooks `before_model`, `after_model`, `wrap_model_call` and `wrap_tool_call`.
+
+**Which to start with:** `create_agent`. Add middleware for rules around the loop. Switch to a hand-built graph when a step must **always** happen, such as "grade the documents before answering". The switch is small: `create_agent` builds the same model ⇄ tools loop you built by hand in [Agents And ReACT Agent Architecture §10](../Agents/Agents%20And%20ReACT%20Agent%20Architecture.md).
+
+### Named designs from research: CRAG, Self-RAG, Adaptive-RAG
+
+Three published designs are common starting points for a hand-built graph (approach 3).
+
+**One thing to know first:** all three papers make their decisions with **small trained models**. When you build them in LangGraph, you normally use a **prompted LLM** in that role instead. That is easier, but it isn't what the papers tested. The CRAG paper found that GPT-3.5, prompted to judge relevance, was less accurate than its fine-tuned evaluator (58–65% vs 84% on PopQA). Current models may do better, so test your grader on your own questions.
+
+| | CRAG | Self-RAG | Adaptive-RAG |
+|---|---|---|---|
+| **Problem it fixes** | Retrieval returns wrong documents | Retrieving when it isn't needed, and answers the sources don't back up | Using one fixed strategy for easy and hard questions alike |
+| **What decides** | A fine-tuned evaluator (T5-large, 0.77B) scores each retrieved document | The generator itself, fine-tuned (Llama 2 7B/13B) to write "reflection tokens" | A trained classifier (T5-large) labels the question's complexity before anything runs |
+| **Flow** | Retrieve → grade → one of three actions → generate, in a single pass | Per sentence: retrieve? → one candidate per passage → critique → keep the best | Classify → no retrieval / one retrieval / multi-step retrieval |
+| **Paper** | Yan et al., 2024 | Asai et al., 2023 | Jeong et al., 2024 |
+
+#### CRAG (Corrective RAG)
+
+```mermaid
+flowchart LR
+    Q([question]) --> R[retrieve] --> E{"evaluator<br/>scores each doc"}
+    E -- "Correct: at least one doc<br/>above the upper threshold" --> K[refine the docs]
+    E -- "Incorrect: every doc<br/>below the lower threshold" --> W["rewrite as keywords<br/>→ web search → refine"]
+    E -- "Ambiguous: in between" --> B[both, combined]
+    K --> G[generate]
+    W --> G
+    B --> G
+```
+
+- **Refine:** split each document into strips of a few sentences, score each strip with the evaluator, drop the irrelevant ones, and join the rest in order.
+- **Incorrect:** the retrieved documents are thrown away. The question is rewritten into search keywords (by ChatGPT in the paper) and sent to a web search API, preferring Wikipedia pages.
+- **Ambiguous** matters: in early experiments with only Correct and Incorrect, results depended heavily on the evaluator being right.
+- It is **one pass** with no retry loop, and it works with any generator LLM. Only the evaluator is trained.
+- **In this note's terms:** `tavily_search` would be the fallback. A simple two-branch LangGraph version is `retrieve → grade_documents → (relevant? generate : rewrite_query → web_search → generate)`.
+
+#### Self-RAG
+
+The model is fine-tuned to write special **reflection tokens** as it answers:
+
+| Token | Question it answers | Values |
+|---|---|---|
+| `Retrieve` | Do I need to retrieve for the next sentence? | yes / no / continue (keep using the current evidence) |
+| `IsRel` | Is this passage relevant? | relevant / irrelevant |
+| `IsSup` | Is my sentence supported by the passage? | fully / partially / no support |
+| `IsUse` | Is the whole answer useful? | 1–5 |
+
+- It works **one sentence at a time**. When it retrieves, it writes one candidate sentence per passage, in parallel, scores each candidate with `IsRel`, `IsSup` and `IsUse`, and keeps the best (beam search). It doesn't rewrite the query and retry.
+- The weights of the three scores can be changed at run time without retraining. In their tests, a higher `IsSup` weight gave more precise citations but less fluent text.
+- **Training:** GPT-4 labeled examples, a critic model was trained on those labels, the critic inserted tokens into about 150k training examples, and the generator was trained on the result. No critic runs at answer time.
+- **In LangGraph** you can't add new tokens to an API model. Instead, ask a prompted LLM the same questions as separate grading nodes (are the documents relevant? is the answer grounded in them? does it answer the question?) and loop back on a "no". That loop is an adaptation: the paper ranks candidates rather than retrying.
+
+#### Adaptive-RAG
+
+```mermaid
+flowchart LR
+    Q([question]) --> C{"classifier:<br/>how complex?"}
+    C -- "A: simple" --> L[LLM answers alone]
+    C -- "B: moderate" --> S[retrieve once → LLM]
+    C -- "C: complex" --> M["multi-step: retrieve → reason →<br/>retrieve again … → answer"]
+```
+
+- **The classifier** is a small model. T5-large was used, and a 60M version did nearly as well. Its training labels were collected automatically: a training question is labeled with the simplest strategy that answered it correctly. Questions no strategy answered get B if they come from a single-hop dataset and C if from a multi-hop one.
+- **Results:** more accurate than the other adaptive methods tested. Compared with running the multi-step strategy on every question, accuracy (F1) was within about 2 points, in roughly half the time or less. The multi-step strategy was IRCoT, which interleaves chain-of-thought reasoning with retrieval.
+- **The weak spot is the classifier:** simple (A) questions were often misclassified as B (47%) or C (22%). With a perfect classifier, results were better on both accuracy and speed.
+- **In this note's terms:** it's a router (approach 4) in front of three strategies, and the "C" branch could be the `create_agent` from §11.
+
+*Papers read in full on 2026-12-16. The middleware example was tested on `langchain` 1.7.0 with a scripted model: after the limit, the run ended with "Tool call limit reached".*
+
+---
+
 > **How this code was checked (2026-12-10):** I installed the current packages on Python 3.12 and ran the code with `DeprecationWarning` treated as an error. No warnings were raised. Live runs: the blog loader (about 43,500 characters of text), `wikipedia_search`, `arxiv_search` and the `ddgs` web search. The vector stores used a fake embedding model and the agent a scripted stand-in for the LLM, since there are no OpenAI or Tavily keys here. The single agent with all six tools took the expected paths (Human → AI tool calls → Tool results → AI answer). The factory tools showed the argument `query` (the `Tool` class showed `__arg1`), `xray=True` drew the subgraph, and `recursion_limit` raised `GraphRecursionError`. I confirmed that `init_chat_model("openai:gpt-6.2-sol")` switches to the Responses API when tools are bound. Real OpenAI and Tavily calls were not run.
 
 **Sources** (read 2026-12-10):
@@ -504,3 +605,7 @@ If the agent picks the wrong tool, **fix the description** first. Make descripti
 - OpenAI, [Deprecations](https://developers.openai.com/api/docs/deprecations), [Models](https://developers.openai.com/api/docs/models), [Changelog](https://developers.openai.com/api/docs/changelog)
 - Tavily, [LangChain integration](https://docs.tavily.com/documentation/integrations/langchain)
 - Lilian Weng, [LLM Powered Autonomous Agents](https://lilianweng.github.io/posts/2023-06-23-agent/) (the blog knowledge base)
+- Yan et al., [Corrective Retrieval Augmented Generation](https://arxiv.org/abs/2401.15884) (2024)
+- Asai et al., [Self-RAG: Learning to Retrieve, Generate, and Critique through Self-Reflection](https://arxiv.org/abs/2310.11511) (2023)
+- Jeong et al., [Adaptive-RAG: Learning to Adapt Retrieval-Augmented Large Language Models through Question Complexity](https://arxiv.org/abs/2403.14403) (2024)
+- LangChain, [Deep Agents overview](https://docs.langchain.com/oss/python/deepagents/overview)
