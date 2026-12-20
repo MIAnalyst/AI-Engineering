@@ -37,7 +37,7 @@ Two papers introduced the idea:
 
 ## 2. What is CoT in RAG?
 
-**CoT in RAG** combines step-by-step reasoning with retrieval. The reasoning can sit in one of two places:
+**CoT in RAG** combines step-by-step reasoning with retrieval. **Before generating the answer, the model reflects at each step:** *what does the evidence tell me, and what is still missing?* In Type 1, that reflection runs over the chunks from a single search. In Type 2, each "what's missing" becomes the next search. The reasoning can sit in one of two places:
 
 ```mermaid
 flowchart LR
