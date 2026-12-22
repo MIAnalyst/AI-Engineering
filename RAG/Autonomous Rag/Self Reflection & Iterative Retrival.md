@@ -112,9 +112,9 @@ Three papers are behind this pattern. Each lesson below shaped a choice in the i
 3. **Most of the gain comes in the first iterations.** Self-Refine's scores kept improving with more iterations, but by less each time.
    **→ We cap attempts at 3.**
 
-**Self-reflection vs Self-RAG.** Self-RAG is a specific, *trained* version of this idea. What we build here is the *prompted* version, which works with any chat model:
+**Self-reflection vs Self-RAG.** Self-RAG is a specific, *trained* version of this idea. Our code in §8–9 is the *prompted* version, which works with any chat model:
 
-| | Self-reflection (this note) | Self-RAG (paper) |
+| | Self-reflection (our code, §8–9) | Self-RAG (paper) |
 |---|---|---|
 | How the check happens | A separate LLM call after the answer | Reflection tokens the fine-tuned model writes while it answers |
 | Granularity | The whole answer | Each sentence |
@@ -580,6 +580,67 @@ The graph has the same shape as the lecture's (`retriever → responder → refl
 
 ---
 
+## 12. Iterative retrieval: the same loop, seen from the search side
+
+The **Iterative Retrieval lecture** (the one after the self-reflection lecture) builds almost the same graph as **our self-reflection code in §8–9**. This section covers what's actually different.
+
+**Iterative retrieval** means the RAG workflow **doesn't settle for the first batch of retrieved documents**. It checks whether the context is adequate. If it isn't, it refines the query, retrieves again, and repeats until it's confident enough to answer, *like a human researcher would*. Standard RAG searches once, and if those documents are incomplete, the answer fails.
+
+The Iterative Retrieval lecture calls this "agentic RAG" and says "an AI agent", but what it builds is a **fixed RAG workflow**, not an agent. The steps (retrieve → generate → reflect → refine) are wired in advance, and the LLM only decides YES or NO at one branch. An agent, like the [ReAct agent](../Agentic%20Rag/ReAct%20Agent%20Architecture%20Implementation%20With%20LangGraph.md), chooses its own next action or tool at every step.
+
+### The one extra node: `refine_query`
+
+The Iterative Retrieval lecture's loop is our self-reflection loop (§8–9) with **one node added**:
+
+```text
+retrieve → generate → reflect ── YES (or attempts ≥ 2) ──→ END
+                         │
+                         └── NO ──→ refine_query ──→ retrieve
+```
+
+**What `refine_query` does.** It runs only after the critic says NO. It's a **second LLM call** that gets the question and the incomplete answer, with the prompt *"The answer appears incomplete. Suggest a better version of the query."* Its reply is stored as `refined_question`, and the next search uses that instead of the original question.
+
+**Our self-reflection code already does that job, inside its reflector.** When our critic says NO, the **same call** also fills `better_search_query` (§8.3), and our retriever searches with it (§8.1):
+
+| Job | Iterative Retrieval lecture | Our self-reflection code (§8–9) |
+|---|---|---|
+| Judge the answer | `reflect` node | `reflector` node |
+| Write a better search query | `refine_query` node: a **2nd LLM call** | `better_search_query` field, in the **reflector's same call** |
+| Search with it | `retrieve` uses `refined_question or question` | `retriever` uses `search_query or question` |
+
+**Is it worth adding `refine_query` to our code as a separate node? No:**
+
+- **It costs one extra LLM call per retry** to produce something our critic already knows. The critic has just written down what's missing.
+- **The lecture's `refine_query` sees less.** It gets only the question and the answer, not the retrieved context or the critic's explanation, so it has to guess what's missing.
+
+A separate node only pays off when rewriting the query needs **its own inputs or its own model**: for example, the list of past queries so it never repeats one, several alternative queries at once, or a cheaper model. It would then sit between our `reflector` and `retriever` nodes and read `state.reflection`.
+
+**Two problems in the Iterative Retrieval lecture's code** (our code already avoids both):
+
+- **`refine_query`'s whole reply became the search query.** In the lecture's run it returned a paragraph of advice (*"To find relevant information… A suggested version of the query: …"*), and that whole paragraph was searched. Our `better_search_query` field holds only the query.
+- **Each search replaced the earlier chunks**, so the second answer lost what the first search found. In our code, chunks accumulate (§8.1). In question 3 (§10), the retry kept the latency chunk from the first search.
+
+The Iterative Retrieval lecture itself says it *"combined both iterative and self reflection"*. That's why its graph looks like ours.
+
+**Still, they are two different ideas:**
+
+| | Self-reflection | Iterative retrieval |
+|---|---|---|
+| **What it is** | A **check**: *is this output good?* | A **search strategy**: *don't stop at the first search* |
+| **Needs retrieval?** | No. A critic can send a summary or generated SQL back with no new search | Yes, that's the point |
+
+Iterative retrieval needs something that decides *"search again?"*. A critic judging the answer is only one option:
+
+| What triggers the next search | Where it's built |
+|---|---|
+| A critic judges the **answer** | Our self-reflection code (§8–9), and the Iterative Retrieval lecture |
+| A judge checks the **retrieved context** *before* any answer is written | Not built in these notes. It's cheaper (no answer written each round), but it can't catch a made-up answer |
+| The **reasoning** writes the next query at every step | [CoT note §10](Chain%20OF%20Thoughts.md) (Type 2, IRCoT). This is the strongest form for multi-step questions |
+
+The Iterative Retrieval lecture's *definition* ("evaluates the adequacy of the initial context") describes the second row. Its *code* builds the first.
+
+---
+
 ## Practical tips
 
 - **The critic can be wrong in both directions.** A false NO wastes calls, and a false YES lets a bad answer through. Log `reflection` for every question. It's the cheapest debugging trace you have, and it shows you which way your critic errs.
@@ -610,6 +671,7 @@ The graph has the same shape as the lecture's (`retriever → responder → refl
 - **Every reflection loop needs a cap** (`MAX_ATTEMPTS`), and most of the gain comes from the first retry.
 - **Self-RAG is the trained version** of this idea. The prompted version here works with any chat model.
 - **It's a plug-in module:** CoT reasons *before* the answer, and self-reflection checks *after* it. Use both where an LLM produces output.
+- **Iterative retrieval is the search-side view of the self-reflection loop** (§12). Self-reflection is a *check*, and iterative retrieval is a *search strategy*. The Iterative Retrieval lecture combines them into the same graph as §8–9, plus a `refine_query` node that our reflector already covers.
 
 ---
 
