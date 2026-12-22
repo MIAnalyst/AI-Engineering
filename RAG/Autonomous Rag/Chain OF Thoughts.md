@@ -144,39 +144,86 @@ It's cheap: **one search and one LLM call.** Use it when the facts are probably 
 
 ### 4.2 Type 2: interleaved CoT + retrieval (the "autonomous" version)
 
-Reasoning and retrieval **take turns**. Each reasoning step looks at the evidence so far and either names the next fact to search for, or decides there is enough to answer. Each search result then shapes the next step.
+Reasoning and retrieval **take turns**: search, think one step, search again using what was just learned, think again, and so on. At each step the model either names the next fact it needs, or decides it has enough to answer.
 
-This was formalised as **IRCoT** in Trivedi et al., *Interleaving Retrieval with Chain-of-Thought Reasoning for Knowledge-Intensive Multi-Step Questions* (arXiv 2212.10509, Dec 2022). The paper's procedure:
+The idea was formalised as **IRCoT** (*Interleaving Retrieval with Chain-of-Thought*) by Trivedi et al., [Interleaving Retrieval with Chain-of-Thought Reasoning for Knowledge-Intensive Multi-Step Questions](https://arxiv.org/abs/2212.10509) (Dec 2022).
 
-1. **Start:** retrieve K paragraphs *"using the question as a query"*.
-2. **Reason step:** the LM writes the **next CoT sentence**, given the question, every paragraph collected so far, and the CoT sentences so far. Only the first new sentence is kept.
-3. **Retrieve step:** the paper *"uses the last generated CoT sentence as a query"*, retrieves K more paragraphs, and **adds** them to the collection.
-4. **Repeat** until the CoT contains *"answer is:"* or 8 steps have passed. The collection is capped at 15 paragraphs.
-5. **Reader:** a separate QA step answers from all the collected paragraphs. The authors found this usually works better than taking the answer from the retrieval-time CoT.
+**How IRCoT works:**
 
-**Results reported in the paper** (BM25 retriever, GPT-3 `code-davinci-002` and Flan-T5, on HotpotQA, 2WikiMultihopQA, MuSiQue and IIRC):
+| Step | What happens |
+|---|---|
+| 1. First search | Search with the user's question, as plain RAG does, and keep the top K paragraphs. (K is a setting; the paper tried 2, 4, 6 and 8.) |
+| 2. Think | Give the model the question, every paragraph collected so far, and its reasoning so far. Let it continue the reasoning, but keep **only the first new sentence**. |
+| 3. Search again | Use that new sentence **as the search query**, and add the K paragraphs it finds to the collection. |
+| 4. Repeat | Go back to step 2. Stop when the reasoning contains *"answer is:"*, or after 8 steps. The collection is capped at 15 paragraphs. |
+| 5. Answer | Give all the collected paragraphs to the model in a **separate call** whose only job is to answer the question. The authors found this usually works better than taking the answer from the reasoning written during the loop. |
 
-- Retrieval recall up to **+21 points** over one-step retrieval, and QA F1 up to **+15 points**.
-- **About 50% fewer factual errors** in the generated CoT on HotpotQA, and about 40% fewer on 2WikiMultihopQA.
-- **Flan-T5-XL (3B) with IRCoT beat GPT-3 (~58× larger) with one-step retrieval.**
-- The stated limits: one LM call per reasoning sentence (cost), long inputs (all those paragraphs plus examples), and the base model must be able to do CoT at all.
+Two design choices do most of the work:
 
-**On our example.** The queries, retrieved text and citation numbers come from the test run of the §10 code; the wording of each thought is illustrative:
+- **One sentence per step.** Each sentence is written right after a search, so it can use what that search found. If the model wrote the whole chain at once, the later sentences would be guesses.
+- **The sentence is the query.** A sentence like *"LangGraph is built by LangChain Inc."* contains the name it just learned, so searching with it finds pages about LangChain. That is how IRCoT gets past the bridge-entity problem from §3.
+
+**What the paper found.** The authors tested on four multi-hop question datasets (HotpotQA, 2WikiMultihopQA, MuSiQue and IIRC), with a keyword search engine (BM25) and two model families: GPT-3 (`code-davinci-002`) and Flan-T5. They compared IRCoT with **one-step retrieval**, which searches once with the question and then answers. That is plain RAG.
+
+| Measure | IRCoT compared with searching once |
+|---|---|
+| **Retrieval recall**: the share of the needed paragraphs that the searches found | Up to **21 points** higher |
+| **QA F1**: how closely the final answer matches the correct one | Up to **15 points** higher |
+| Factual mistakes in the model's reasoning | About **50% fewer** on HotpotQA, and **40% fewer** on 2WikiMultihopQA |
+| Small model vs large model | **Flan-T5-XL (3B) using IRCoT beat GPT-3**, a model about 58× larger that searched only once |
+
+The last row stands out: in that comparison, better retrieval made up for a model 58 times smaller.
+
+**Limits the authors state:**
+
+- **Cost:** one model call for every reasoning sentence, plus the final answer call.
+- **Long inputs:** every call carries all the paragraphs collected so far, plus the worked examples in the prompt.
+- **A capable base model:** the model must already be able to write step-by-step reasoning.
+
+**On our example.** The diagram below runs Type 2 on our question. Our §10 code differs from IRCoT in one way: the model writes a short, separate search query instead of searching with its reasoning sentence (see the table in §10). The queries, the text each search found and the citation numbers come from the test run of the §10 code. The wording of each "think" step is illustrative.
 
 ```mermaid
-flowchart TD
-    Q(["Which is older: the company behind LangGraph<br/>or the company behind LlamaIndex?"]) --> R0["retrieve: the question itself<br/>→ 3 LlamaIndex chunks + 1 LangSmith chunk"]
-    R0 --> T1["think 1: I need to know which company builds LangGraph"]
-    T1 --> R1["retrieve: 'Which company builds LangGraph?'<br/>→ README: 'LangGraph is built by LangChain Inc'"]
-    R1 --> T2["think 2: LangGraph is built by LangChain Inc [7]<br/>→ when was LangChain founded?"]
-    T2 --> R2["retrieve: 'When was LangChain Inc. founded or incorporated?'<br/>→ 'launched in October 2022… In April 2023, LangChain had incorporated'"]
-    R2 --> T3["think 3: LangChain: Oct 2022 / by Apr 2023 [8].<br/>LlamaIndex: incorporated Apr 2023 [2], but when did the project start?"]
-    T3 --> R3["retrieve: 'When did the LlamaIndex project start?'<br/>→ 'side project by Jerry Liu… begun in late 2022'"]
-    R3 --> T4["think 4: 'late 2022' [11] is not precise enough<br/>to compare with October 2022"]
-    T4 --> R4["retrieve: 'When did Jerry Liu first publish LlamaIndex on GitHub?'<br/>→ 'published it to GitHub in November 2022, under the name GPT Tree Index'"]
-    R4 --> T5["think 5: Nov 2022 [13], incorporated Apr 2023 [2].<br/>I have both → answer"]
-    T5 --> A(["answer: LangChain is older as a project (Oct vs Nov 2022).<br/>The sources date both incorporations to April 2023"])
+flowchart TB
+    subgraph ROW1["Start: search with the question itself"]
+        direction LR
+        Q("Which is older:<br/>the company<br/>behind LangGraph<br/>or the one behind<br/>LlamaIndex?") --> R0["retrieve: the question<br/>→ 3 LlamaIndex chunks<br/>+ 1 LangSmith chunk"] --> T1["think 1:<br/>who builds LangGraph?<br/>not in the evidence"]
+    end
+    subgraph ROW2["The LangGraph side"]
+        direction LR
+        subgraph H1["Hop 1"]
+            direction LR
+            R1["retrieve:<br/>'Which company<br/>builds LangGraph?'<br/>→ 'built by<br/>LangChain Inc'"] --> T2["think 2:<br/>LangChain<br/>Inc. [7]<br/>→ when was it<br/>founded?"]
+        end
+        subgraph H2["Hop 2"]
+            direction LR
+            R2["retrieve:<br/>'When was LangChain<br/>Inc. founded?'<br/>→ 'launched in<br/>October 2022'"] --> T3["think 3:<br/>LangChain:<br/>Oct 2022 [8],<br/>inc. by Apr 2023<br/>→ LlamaIndex next"]
+        end
+        H1 --> H2
+    end
+    subgraph ROW3["The LlamaIndex side"]
+        direction LR
+        subgraph H3["Hop 3"]
+            direction LR
+            R3["retrieve:<br/>'When did the<br/>LlamaIndex project<br/>start?'<br/>→ 'late 2022'"] --> T4["think 4:<br/>'late 2022' [11]<br/>is too vague"]
+        end
+        subgraph H4["Hop 4"]
+            direction LR
+            R4["retrieve:<br/>'When did<br/>Jerry Liu first<br/>publish<br/>LlamaIndex?'<br/>→ 'November<br/>2022'"] --> T5["think 5:<br/>Nov 2022 [13],<br/>inc. Apr 2023 [2]<br/>→ enough, answer"]
+        end
+        H3 --> H4
+    end
+    A("<b>answer:</b><br/>LangChain<br/>is older as<br/>a project<br/>(Oct vs Nov 2022).<br/>Both were<br/>incorporated<br/>in April 2023.")
+    ROW1 -->|search| ROW2 -->|search| ROW3 -->|answer| A
+
+    classDef retrieve fill:#e3f0ff,stroke:#3b6fb6,color:#111
+    classDef think fill:#fff4d6,stroke:#c08a00,color:#111
+    class R0,R1,R2,R3,R4 retrieve
+    class T1,T2,T3,T4,T5 think
+    classDef endpoint fill:#eef7ee,stroke:#3c8a3c,color:#111
+    class Q,A endpoint
 ```
+
+Each row reads left to right. **Blue boxes are searches and yellow boxes are reasoning steps**, so you can see them alternate. The LangGraph chain (hops 1–2) and the LlamaIndex chain (hops 3–4) each get their own row.
 
 Look at **think 2** and **think 4**. Each one writes its query using a name that only appeared in the evidence just before: **"LangChain"** in think 2 and **"Jerry Liu"** in think 4. That's the bridge-entity problem from §3 being solved, and Type 1 can't do it.
 
@@ -240,13 +287,7 @@ flowchart LR
 4. When was the company behind LlamaIndex founded?
 ```
 
-Sub-question 2 was written before anyone knew the company is called LangChain, so it can't contain the word. Here is what each kind of query actually retrieved from our index:
-
-| Query | Who writes it | LangChain's "History" chunk (Oct 2022 / Apr 2023) retrieved? |
-|---|---|---|
-| "When was **the company behind LangGraph** founded?" | Decomposition (sub-question 2) | ✗ It got 3 LangGraph README chunks and the LangSmith chunk |
-| "When was **LangChain Inc.** founded or incorporated?" | Interleaved CoT (think 2) | ✓ Ranked **first** |
-| "When was the company behind LlamaIndex founded?" | Decomposition (sub-question 4) | n/a. It works, because the company has the same name as the product |
+Sub-question 2 was written before anyone knew the company is called LangChain, so it can't contain the word. 
 
 | | Query decomposition | CoT in RAG (interleaved) |
 |---|---|---|
@@ -761,7 +802,7 @@ print("\nQueries:", result_type2["queries"])
 show(result_type2)
 ```
 
-- **`"queries": [question]`** seeds the loop, so the first `retrieve` searches with the question itself.
+- **`"queries": [question]`** puts the user's question in the query list before the graph starts. retrieve_step always searches with the last item in that list, and the graph starts at retrieve, before think has written any query. So the first search uses the question itself, as in IRCoT.
 - **`recursion_limit=25`** is a second safety net on top of `MAX_STEPS`. Each step costs 2 graph steps (`think` + `retrieve`), so 6 steps plus the start and `answer` stay well under 25.
 
 Example output. The queries, the retrieval results and the citation numbers come from a real run; the wording of the thoughts is illustrative:
